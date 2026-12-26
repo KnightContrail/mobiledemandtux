@@ -82,7 +82,7 @@ If the back camera's colours are wrong, run this and pick the best of four pictu
 t1550-camera colour-test
 ```
 
-If the colours are still weak, or blue and yellow are swapped, edit the `[back]` part of `/etc/t1550-camera.conf`, then run `t1550-camera restart`. Try `saturation = 3.0` and `swap_blue_yellow = yes`, which is close to what the first tablet needed.
+If the colours are still weak, or blue and yellow are swapped, edit the `[back]` part of `/etc/t1550-camera.conf`, then run `t1550-camera restart`. Try `saturation = 3.0` and `swap_blue_yellow = yes`, which is close to what the first tablet needed. If a camera's picture is upside down, change `rotate180` in the same file.
 
 After a kernel update the drivers rebuild themselves in the background. If a new kernel changes the driver too much, the cameras stop working until the patch is updated. Nothing else is affected.
 
@@ -104,7 +104,8 @@ sudo dmesg | grep -iE 'atomisp|ov[0-9]{4}|ipu'
 | Freeze guard, rotation correction, screen and lock times | Worked | Same values, script rebuilt |
 | Touch desktop settings | Worked | Original script, lightly changed |
 | Theme, start menu, swipe-down menu | Worked | Rebuilt. Tested on a KDE desktop in the cloud, so details may look different |
-| Speaker default, dock beeps | Worked | Rebuilt. Tested with stand-ins |
+| Speaker default | Worked | Rebuilt. Tested with a stand-in |
+| Dock beeps | Beeps heard, real docking not confirmed | Rebuilt. Tested with a stand-in |
 | GPS in Organic Maps | Worked | Rebuilt. The way it connects to KDE is a best guess |
 | Barcode scanner | Read barcodes | Rebuilt. Assumes the scanner appears as a serial device |
 | Hidden apps | 29 apps | The exact list was lost. This is a new list |
