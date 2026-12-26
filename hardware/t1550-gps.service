@@ -1,0 +1,14 @@
+[Unit]
+Description=Pass the T1550 GPS receiver to the location service
+BindsTo=dev-t1550\x2dgps.device
+After=dev-t1550\x2dgps.device
+
+[Service]
+RuntimeDirectory=t1550-gps
+# Only the location service can read the position directly. Apps have to ask it.
+ExecStart=/usr/bin/socat -u OPEN:/dev/t1550-gps,b9600,raw,echo=0 UNIX-LISTEN:/run/t1550-gps/nmea.sock,user=geoclue,group=geoclue,mode=600
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=dev-t1550\x2dgps.device

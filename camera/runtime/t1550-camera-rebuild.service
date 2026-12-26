@@ -1,0 +1,14 @@
+[Unit]
+Description=Rebuild the T1550 camera drivers after a kernel update
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/t1550-camera rebuild
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=multi-user.target

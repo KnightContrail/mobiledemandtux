@@ -1,0 +1,12 @@
+[Unit]
+Description=Send sound to the T1550 speaker
+PartOf=graphical-session.target
+After=graphical-session.target pipewire-pulse.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/t1550-speaker
+
+
+[Install]
+WantedBy=graphical-session.target

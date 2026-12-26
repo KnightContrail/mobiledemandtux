@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Camera
+Comment=Take pictures with the front and back cameras
+Exec=/usr/local/bin/t1550-camera-app
+Icon=camera-photo
+Categories=Graphics;Photography;

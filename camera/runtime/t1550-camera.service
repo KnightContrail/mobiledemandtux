@@ -1,0 +1,11 @@
+[Unit]
+Description=T1550 camera
+
+[Service]
+Type=notify
+ExecStartPre=/usr/local/bin/t1550-camera load
+ExecStart=/usr/local/lib/t1550-camera/camd
+ExecStopPost=/usr/local/bin/t1550-camera unload
+RuntimeDirectory=t1550-camera
+RuntimeDirectoryPreserve=yes
+Restart=no

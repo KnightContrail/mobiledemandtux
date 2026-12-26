@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Reads the T1550 cameras, corrects the picture and feeds a normal webcam device.
+
+Runs as root from t1550-camera.service while the camera is switched on. The virtual
+webcam stays open while switching between front and back, so apps don't lose it.
+"""
+import configparser
+import fcntl
+import glob
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+CONFIG = "/etc/t1550-camera.conf"
+STATE = "/run/t1550-camera/side"
+OUTPUT = "/dev/video42"
+WIDTH, HEIGHT = 1280, 960
+REAR = ("ov5648", "ov5693", "ov5670")
+VIDIOC_S_FMT = 0xC0D05605
+FOURCC_YU12 = 0x32315559
+PIX_NONE, OUT = 1, 2
+
+switch = False
+
+
+def run(*args):
+    return subprocess.run(args, capture_output=True, text=True).stdout
+
+
+def find_node(prefix, text):
+    for name in sorted(glob.glob(f"/sys/class/video4linux/{prefix}*/name")):
+        with open(name) as f:
+            if text in f.read().lower():
+                return "/dev/" + name.split("/")[-2]
+
+
+def pick_input(listing, side):
+    """The input number and sensor name for a side, from v4l2-ctl --list-inputs."""
+    found = re.findall(r"Input\s*:\s*(\d+).*?Name\s*:\s*(\S+)", listing, re.S)
+    rear = [(int(n), s.lower()) for n, s in found if s.lower().startswith(REAR)]
+    front = [(int(n), s.lower()) for n, s in found if not s.lower().startswith(REAR)]
+    match = rear if side == "back" else front
+    return match[0] if match else None
+
+
+def controls(text):
+    """{name: (min, max, value)} from v4l2-ctl --list-ctrls."""
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"\s*(\w+) 0x\w+ \(int\w*\)\s*: min=(-?\d+) max=(-?\d+).* value=(-?\d+)", line)
+        if m:
+            out[m[1]] = tuple(int(x) for x in m.groups()[1:])
+    return out
+
+
+class Correction:
+    """Brightness curve, colour strength, tint and rotation, all by lookup table."""
+
+    def __init__(self, cfg):
+        self.rotate = cfg.getboolean("rotate180", False)
+        self.saturation = cfg.getfloat("saturation", 1.0)
+        self.swap_blue_yellow = cfg.getboolean("swap_blue_yellow", False)
+        self.white_balance = cfg.getfloat("white_balance", 0.5)
+        gamma = cfg.getfloat("gamma", 1.0)
+        ramp = np.arange(256) / 255.0
+        self.luma = np.rint(255 * ramp ** (1 / gamma)).astype(np.uint8)
+        self.tint = np.zeros(2)
+
+    def chroma_table(self, i):
+        gain = self.saturation * (-1 if i == 0 and self.swap_blue_yellow else 1)
+        return np.clip(np.rint((np.arange(256) - 128 - self.tint[i]) * gain + 128), 0, 255).astype(np.uint8)
+
+    def __call__(self, y, u, v):
+        means = np.array([u[::8, ::8].mean() - 128, v[::8, ::8].mean() - 128])
+        # Move slowly towards the measured tint, so one bright object doesn't flip the colours.
+        self.tint += 0.1 * (means * self.white_balance - self.tint)
+        out = [self.luma[y], self.chroma_table(0)[u], self.chroma_table(1)[v]]
+        if self.rotate:
+            out = [p[::-1, ::-1] for p in out]
+        return out
+
+
+class Exposure:
+    """Automatic brightness for sensors that don't do it themselves."""
+
+    def __init__(self, node, cfg):
+        self.node, self.target = node, cfg.getint("brightness_target", 110)
+        self.next = 0
+        listing = run("v4l2-ctl", "-d", node, "--list-ctrls") if node else ""
+        ctrls = controls(listing)
+        self.on = "exposure" in ctrls and "analogue_gain" in ctrls and "auto_exposure" not in listing
+        if self.on:
+            self.exp_max, self.exposure = ctrls["exposure"][1], ctrls["exposure"][2]
+            self.gain_min, self.gain_max = max(ctrls["analogue_gain"][0], 16), ctrls["analogue_gain"][1]
+            self.gain = max(ctrls["analogue_gain"][2], self.gain_min)
+
+    def step(self, mean):
+        """New (exposure, gain) for a measured brightness, or None to leave it."""
+        ratio = min(max(self.target / max(mean, 1), 0.5), 2.0)
+        if 0.9 < ratio < 1.1:
+            return None
+        want = self.exposure * self.gain * ratio ** 0.7
+        # Exposure first, because gain adds grain.
+        self.exposure = int(min(max(want / self.gain_min, 4), self.exp_max))
+        self.gain = int(min(max(want / self.exposure, self.gain_min), self.gain_max))
+        return self.exposure, self.gain
+
+    def update(self, y):
+        if not self.on or time.monotonic() < self.next:
+            return
+        self.next = time.monotonic() + 0.4
+        new = self.step(y[::16, ::16].mean())
+        if new:
+            run("v4l2-ctl", "-d", self.node, "-c", f"exposure={new[0]},analogue_gain={new[1]}")
+
+
+def split(frame, w, h, stride):
+    """Planes of a YU12 frame, without the padding at the end of each row."""
+    size = stride * h
+    half = stride // 2 * (h // 2)
+    y = frame[:size].reshape(h, stride)[:, :w]
+    u = frame[size:size + half].reshape(h // 2, stride // 2)[:, :w // 2]
+    v = frame[size + half:size + 2 * half].reshape(h // 2, stride // 2)[:, :w // 2]
+    return y, u, v
+
+
+def fit(plane, h, w, fill):
+    """Crop or pad a plane to the size the virtual webcam uses."""
+    plane = plane[:h, :w]
+    if plane.shape == (h, w):
+        return plane
+    out = np.full((h, w), fill, np.uint8)
+    out[:plane.shape[0], :plane.shape[1]] = plane
+    return out
+
+
+def output_format(w, h):
+    pix = struct.pack("8I", w, h, FOURCC_YU12, PIX_NONE, w, w * h * 3 // 2, 8, 0)
+    return bytearray(struct.pack("II", OUT, 0) + pix + bytes(208 - 8 - len(pix)))
+
+
+def read_frame(pipe, size):
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = pipe.read(size - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return np.frombuffer(buf, np.uint8)
+
+
+def stream(out, side, cfg):
+    """Send frames until the camera stops or the user switches sides."""
+    global switch
+    switch = False
+    node = find_node("video", "atomisp")
+    if not node:
+        sys.exit("The camera driver is not loaded.")
+    chosen = pick_input(run("v4l2-ctl", "-d", node, "--list-inputs"), side)
+    if not chosen:
+        print(f"No {side} camera was found.", flush=True)
+        time.sleep(2)
+        return
+    number, sensor = chosen
+    run("v4l2-ctl", "-d", node, "-i", str(number))
+    run("v4l2-ctl", "-d", node, f"--set-fmt-video=width={WIDTH},height={HEIGHT},pixelformat=YU12")
+    info = run("v4l2-ctl", "-d", node, "--get-fmt-video")
+    w, h = map(int, re.search(r"Width/Height\s*:\s*(\d+)/(\d+)", info).groups())
+    stride = int(re.search(r"Bytes per Line\s*:\s*(\d+)", info)[1])
+    size = int(re.search(r"Size Image\s*:\s*(\d+)", info)[1])
+    print(f"{side}: {sensor}, input {number}, {w}x{h}, {stride} bytes per line", flush=True)
+
+    correct = Correction(cfg)
+    exposure = Exposure(find_node("v4l-subdev", sensor.split()[0]), cfg)
+    child = subprocess.Popen(
+        ["v4l2-ctl", "-d", node, "--stream-mmap=4", "--stream-to=-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        while not switch:
+            raw = read_frame(child.stdout, size)
+            if raw is None:
+                print("The camera stopped sending pictures.", flush=True)
+                time.sleep(1)
+                return
+            y, u, v = split(raw, w, h, stride)
+            exposure.update(y)
+            y, u, v = correct(y, u, v)
+            y = fit(y, HEIGHT, WIDTH, 0)
+            u, v = (fit(p, HEIGHT // 2, WIDTH // 2, 128) for p in (u, v))
+            os.write(out, b"".join(np.ascontiguousarray(p).tobytes() for p in (y, u, v)))
+    finally:
+        child.terminate()
+        child.wait()
+
+
+def on_switch(*_):
+    global switch
+    switch = True
+
+
+def notify_ready():
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(b"READY=1", address.replace("@", "\0", 1))
+
+
+def main():
+    signal.signal(signal.SIGHUP, on_switch)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    out = os.open(OUTPUT, os.O_RDWR)
+    fcntl.ioctl(out, VIDIOC_S_FMT, output_format(WIDTH, HEIGHT))
+    notify_ready()
+    while True:
+        with open(STATE) as f:
+            side = f.read().strip()
+        cfg = configparser.ConfigParser()
+        cfg.read(CONFIG)
+        if side not in cfg:
+            cfg[side] = {}
+        stream(out, side, cfg[side])
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Two short beeps when the tablet is docked or undocked.
+
+The dock is noticed by its power, so a plain charger beeps too.
+    t1550-dock-beep          watch and beep
+    t1550-dock-beep --test   beep once now
+"""
+import glob
+import math
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+RATE, TONE, LENGTH, GAP, VOLUME = 44100, 1000, 0.07, 0.05, 0.18
+SETTLE = 2  # the dock connection can flicker for a moment
+
+
+def make_beeps(path):
+    def tone():
+        n = int(RATE * LENGTH)
+        for i in range(n):
+            fade = min(1, i / 100, (n - i) / 100)  # no clicks at the ends
+            square = 1 if math.sin(2 * math.pi * TONE * i / RATE) >= 0 else -1
+            yield int(32767 * VOLUME * fade * square)
+
+    samples = [*tone(), *[0] * int(RATE * GAP), *tone()]
+    with wave.open(path, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(RATE)
+        f.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+
+
+def powered(root="/sys/class/power_supply"):
+    for path in glob.glob(f"{root}/*/online"):
+        with open(path.replace("online", "type")) as kind, open(path) as online:
+            if kind.read().strip() != "Battery" and online.read().strip() == "1":
+                return True
+    return False
+
+
+def main():
+    with tempfile.NamedTemporaryFile(suffix=".wav") as sound:
+        make_beeps(sound.name)
+
+        def beep():
+            subprocess.run(["pw-play", sound.name], check=False)
+
+        if "--test" in sys.argv:
+            beep()
+            return
+        watch = subprocess.Popen(["udevadm", "monitor", "--udev", "--subsystem-match=power_supply"],
+                                 stdout=subprocess.PIPE)
+        before = powered()
+        while watch.poll() is None:
+            select.select([watch.stdout], [], [])
+            if not watch.stdout.read1(65536):
+                break
+            time.sleep(SETTLE)
+            now = powered()
+            if now != before:
+                before = now
+                beep()
+
+
+if __name__ == "__main__":
+    main()

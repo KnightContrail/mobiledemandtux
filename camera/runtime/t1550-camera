@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Camera switch for the T1550.
+#   t1550-camera on|off|toggle|front|back|status|restart
+#   t1550-camera colour-test      take 4 back-camera pictures and pick the best colours
+#   t1550-camera rebuild          rebuild the drivers for installed kernels that lack them
+set -euo pipefail
+export LC_ALL=C
+CONF=/etc/t1550-camera.conf
+RUN=/run/t1550-camera
+SENSORS=(ov5648 ov2680 ov5693)
+ME=/usr/local/bin/t1550-camera
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+is_on() { systemctl is-active --quiet t1550-camera.service; }
+have_driver() { [[ -e /lib/modules/$1/updates/t1550-camera/atomisp.ko ]]; }
+
+case ${1:-} in
+    status) if is_on; then echo "on $(cat "$RUN/side" 2>/dev/null || echo front)"; else echo off; fi; exit ;;
+    toggle) if is_on; then exec "$ME" off; else exec "$ME" on; fi ;;
+    on|off|front|back|restart|colour-set)
+        [[ $EUID -eq 0 ]] || exec sudo -n "$ME" "$@" ;;
+    rebuild|load|unload) [[ $EUID -eq 0 ]] || exec sudo "$ME" "$@" ;;
+    colour-test) [[ $EUID -ne 0 ]] || die "Run this without sudo." ;;
+    *) sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac
+
+setting() { sed -n "/^\[$1\]/,/^\[/s/^$2 *= *//p" "$CONF" | head -n1; }
+
+drop() { local m; for m in "$@"; do modprobe -r "$m" 2>/dev/null || true; done; }
+
+load() {
+    have_driver "$(uname -r)" || die "The camera drivers are not built for this kernel yet. Run: sudo t1550-camera rebuild"
+    # The sensors must load after the image processor, which describes them to the kernel.
+    drop intel_atomisp2_pm "${SENSORS[@]}"
+    modprobe atomisp
+    modprobe ov2680
+    modprobe ov5648 "x_shift=$(setting back x_shift)" "y_shift=$(setting back y_shift)"
+    modprobe v4l2loopback video_nr=42 card_label="Tablet camera" exclusive_caps=1
+    udevadm settle --timeout=10
+}
+
+unload() {
+    drop v4l2loopback atomisp atomisp_gmin_platform "${SENSORS[@]}"
+    # This one keeps the image processor powered down while nothing uses it.
+    modprobe intel_atomisp2_pm 2>/dev/null || true
+}
+
+rebuild() {
+    local dir kernel failed=0
+    for dir in /lib/modules/*/; do
+        kernel=$(basename "$dir")
+        [[ -e $dir/vmlinuz && -e $dir/build/Makefile ]] || continue
+        have_driver "$kernel" && continue
+        bash /usr/local/lib/t1550-camera/build.sh "$kernel" || failed=1
+    done
+    return $failed
+}
+
+colour_test() {
+    local dir n x y pick
+    dir=$(xdg-user-dir PICTURES 2>/dev/null || echo "$HOME/Pictures")/camera-colour-test
+    echo "This takes 4 pictures with the back camera. Close the Camera app and point the"
+    echo "back of the tablet at something red, green, blue and yellow in good light."
+    read -rp "Press Enter to start, or Ctrl+C to stop. " _
+    mkdir -p "$dir"
+    sudo "$ME" back
+    n=0
+    for y in 0 1; do for x in 0 1; do
+        n=$((n + 1))
+        sudo "$ME" colour-set "$x" "$y"
+        sleep 4
+        ffmpeg -loglevel error -y -f v4l2 -i /dev/video42 -frames:v 1 "$dir/$n.jpg" </dev/null
+        echo "Picture $n taken"
+    done; done
+    xdg-open "$dir" >/dev/null 2>&1 || true
+    read -rp "Which picture has the right colours? 1, 2, 3 or 4: " pick
+    [[ $pick == [1-4] ]] || die "Nothing chosen. Run the test again."
+    sudo "$ME" colour-set $(((pick - 1) % 2)) $(((pick - 1) / 2))
+    rm -r "$dir"
+    echo "Saved. The test pictures are deleted."
+}
+
+case $1 in
+    load|unload|rebuild) "$1" ;;
+    on|front|back)
+        mkdir -p "$RUN"
+        case $1 in
+            on) [[ -e $RUN/side ]] || echo front >"$RUN/side" ;;
+            *) echo "$1" >"$RUN/side" ;;
+        esac
+        if is_on; then systemctl kill -s HUP --kill-whom=main t1550-camera.service
+        else systemctl start t1550-camera.service; fi ;;
+    off) systemctl stop t1550-camera.service ;;
+    restart) systemctl restart t1550-camera.service ;;
+    colour-set)
+        [[ ${2:-} == [01] && ${3:-} == [01] ]] || die "colour-set needs two values, 0 or 1."
+        sed -i -e "s/^x_shift *=.*/x_shift = $2/" -e "s/^y_shift *=.*/y_shift = $3/" "$CONF"
+        if [[ -e /sys/module/ov5648/parameters/x_shift ]]; then
+            echo "$2" >/sys/module/ov5648/parameters/x_shift
+            echo "$3" >/sys/module/ov5648/parameters/y_shift
+        fi
+        if is_on; then systemctl kill -s HUP --kill-whom=main t1550-camera.service; fi ;;
+    colour-test) colour_test ;;
+esac

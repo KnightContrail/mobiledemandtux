@@ -1,0 +1,216 @@
+diff -ruN a/drivers/media/i2c/ov5648.c b/drivers/media/i2c/ov5648.c
+--- a/drivers/media/i2c/ov5648.c	2026-12-26 03:47:44.670525481 +0000
++++ b/drivers/media/i2c/ov5648.c	2026-12-26 03:48:40.047024472 +0000
+@@ -4,6 +4,7 @@
+  * Author: Paul Kocialkowski <paul.kocialkowski@bootlin.com>
+  */
+ 
++#include <linux/acpi.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+@@ -22,6 +23,7 @@
+ /* Clock rate */
+ 
+ #define OV5648_XVCLK_RATE			24000000
++#define OV5648_XVCLK_RATE_19_2			19200000
+ 
+ /* Register definitions */
+ 
+@@ -703,6 +705,49 @@
+ 	.sel_div	= 1,
+ };
+ 
++/*
++ * XVCLK = 19.2 MHz (Intel Cherry Trail PMC clock), added for the T1550.
++ * 8 bits:  19.2 / 2 * 70 = 672 MHz, the same as with a 24 MHz clock.
++ * 10 bits: 19.2 / 2 * 88 = 844.8 MHz instead of 840 MHz.
++ * ADC:     19.2 / 2 * 21 = 201.6 MHz instead of 200 MHz.
++ */
++static const struct ov5648_pll1_config ov5648_pll1_config_19_2_8_bits = {
++	.pll_pre_div	= 2,
++	.pll_mul	= 70,
++	.sys_div	= 2,
++	.root_div	= 1,
++	.sclk_div	= 1,
++	.mipi_div	= 1,
++};
++
++static const struct ov5648_pll1_config ov5648_pll1_config_19_2_10_bits = {
++	.pll_pre_div	= 2,
++	.pll_mul	= 88,
++	.sys_div	= 2,
++	.root_div	= 1,
++	.sclk_div	= 1,
++	.mipi_div	= 1,
++};
++
++static const struct ov5648_pll2_config ov5648_pll2_config_19_2 = {
++	.plls_pre_div	= 2,
++	.plls_div_r	= 1,
++	.plls_mul	= 21,
++	.sys_div	= 1,
++	.sel_div	= 1,
++};
++
++/*
++ * Moves the picture by one pixel so the colour filter lines up with what the
++ * image processor expects. Read when streaming starts.
++ */
++static bool x_shift;
++module_param(x_shift, bool, 0644);
++MODULE_PARM_DESC(x_shift, "Shift the picture by one pixel horizontally");
++static bool y_shift;
++module_param(y_shift, bool, 0644);
++MODULE_PARM_DESC(y_shift, "Shift the picture by one pixel vertically");
++
+ static const struct ov5648_mode ov5648_modes[] = {
+ 	/* 2592x1944 */
+ 	{
+@@ -939,6 +984,7 @@
+ static const s64 ov5648_link_freq_menu[] = {
+ 	210000000,
+ 	168000000,
++	211200000,
+ };
+ 
+ static const char *const ov5648_test_pattern_menu[] = {
+@@ -1217,6 +1263,17 @@
+ 			    OV5648_MANUAL_CTRL_FRAME_DELAY(1));
+ }
+ 
++static const struct ov5648_pll1_config *
++ov5648_pll1_config(struct ov5648_sensor *sensor,
++		   const struct ov5648_mode *mode, unsigned int index)
++{
++	if (clk_get_rate(sensor->xvclk) != OV5648_XVCLK_RATE_19_2)
++		return mode->pll1_config[index];
++
++	return index ? &ov5648_pll1_config_19_2_10_bits :
++		       &ov5648_pll1_config_19_2_8_bits;
++}
++
+ static unsigned long ov5648_mode_pll1_rate(struct ov5648_sensor *sensor,
+ 					   const struct ov5648_pll1_config *config)
+ {
+@@ -1255,11 +1312,11 @@
+ 
+ 	switch (mbus_code) {
+ 	case MEDIA_BUS_FMT_SBGGR8_1X8:
+-		config = mode->pll1_config[0];
++		config = ov5648_pll1_config(sensor, mode, 0);
+ 		value |= OV5648_PLL_CTRL0_BITS(8);
+ 		break;
+ 	case MEDIA_BUS_FMT_SBGGR10_1X10:
+-		config = mode->pll1_config[1];
++		config = ov5648_pll1_config(sensor, mode, 1);
+ 		value |= OV5648_PLL_CTRL0_BITS(10);
+ 		break;
+ 	default:
+@@ -1295,7 +1352,9 @@
+ static int ov5648_mode_pll2_configure(struct ov5648_sensor *sensor,
+ 				      const struct ov5648_mode *mode)
+ {
+-	const struct ov5648_pll2_config *config = mode->pll2_config;
++	const struct ov5648_pll2_config *config =
++		clk_get_rate(sensor->xvclk) == OV5648_XVCLK_RATE_19_2 ?
++		&ov5648_pll2_config_19_2 : mode->pll2_config;
+ 	int ret;
+ 
+ 	ret = ov5648_write(sensor, OV5648_PLLS_DIV_REG,
+@@ -1335,12 +1394,12 @@
+ 	/* Offset X */
+ 
+ 	ret = ov5648_write(sensor, OV5648_OFFSET_X_H_REG,
+-			   OV5648_OFFSET_X_H(mode->offset_x));
++			   OV5648_OFFSET_X_H(mode->offset_x + x_shift));
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = ov5648_write(sensor, OV5648_OFFSET_X_L_REG,
+-			   OV5648_OFFSET_X_L(mode->offset_x));
++			   OV5648_OFFSET_X_L(mode->offset_x + x_shift));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1393,12 +1452,12 @@
+ 	/* Offset Y */
+ 
+ 	ret = ov5648_write(sensor, OV5648_OFFSET_Y_H_REG,
+-			   OV5648_OFFSET_Y_H(mode->offset_y));
++			   OV5648_OFFSET_Y_H(mode->offset_y + y_shift));
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = ov5648_write(sensor, OV5648_OFFSET_Y_L_REG,
+-			   OV5648_OFFSET_Y_L(mode->offset_y));
++			   OV5648_OFFSET_Y_L(mode->offset_y + y_shift));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1500,10 +1559,10 @@
+ 
+ 	switch (mbus_code) {
+ 	case MEDIA_BUS_FMT_SBGGR8_1X8:
+-		config = mode->pll1_config[0];
++		config = ov5648_pll1_config(sensor, mode, 0);
+ 		break;
+ 	case MEDIA_BUS_FMT_SBGGR10_1X10:
+-		config = mode->pll1_config[1];
++		config = ov5648_pll1_config(sensor, mode, 1);
+ 		break;
+ 	default:
+ 		return 0;
+@@ -2530,7 +2589,7 @@
+ 	}
+ 
+ 	rate = clk_get_rate(sensor->xvclk);
+-	if (rate != OV5648_XVCLK_RATE) {
++	if (rate != OV5648_XVCLK_RATE && rate != OV5648_XVCLK_RATE_19_2) {
+ 		dev_err(dev, "clock rate %lu Hz is unsupported\n", rate);
+ 		ret = -EINVAL;
+ 		goto error_endpoint;
+@@ -2619,10 +2678,18 @@
+ };
+ MODULE_DEVICE_TABLE(of, ov5648_of_match);
+ 
++static const struct acpi_device_id ov5648_acpi_match[] = {
++	{ "OVTI5648" },
++	{ "XXOV5648" },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, ov5648_acpi_match);
++
+ static struct i2c_driver ov5648_driver = {
+ 	.driver = {
+ 		.name = "ov5648",
+ 		.of_match_table = ov5648_of_match,
++		.acpi_match_table = ov5648_acpi_match,
+ 		.pm = &ov5648_pm_ops,
+ 	},
+ 	.probe = ov5648_probe,
+diff -ruN a/drivers/media/pci/intel/ipu-bridge.c b/drivers/media/pci/intel/ipu-bridge.c
+--- a/drivers/media/pci/intel/ipu-bridge.c	2026-12-26 03:47:44.679039613 +0000
++++ b/drivers/media/pci/intel/ipu-bridge.c	2026-12-26 03:48:40.024871416 +0000
+@@ -69,6 +69,9 @@
+ 	IPU_SENSOR_CONFIG("HIMX2172", 1, 384000000),
+ 	/* GalaxyCore GC0310 */
+ 	IPU_SENSOR_CONFIG("INT0310", 1, 55692000),
++	/* Omnivision OV5648 (T1550 rear camera) */
++	IPU_SENSOR_CONFIG("OVTI5648", 2, 211200000, 168000000),
++	IPU_SENSOR_CONFIG("XXOV5648", 2, 211200000, 168000000),
+ 	/* Omnivision OV5693 */
+ 	IPU_SENSOR_CONFIG_MATCH_FL("INT33BE", ipu6_ov5693_ncont_clk,
+ 				   IPU_BR_FL_CSI2_CLK_NONCONTINUOUS,
+diff -ruN a/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c b/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c
+--- a/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c	2026-12-26 03:47:44.688384149 +0000
++++ b/drivers/staging/media/atomisp/pci/atomisp_csi2_bridge.c	2026-12-26 03:48:40.045521666 +0000
+@@ -360,6 +360,8 @@
+ 	 * an i2c-client for the VCM, so it is disabled for now.
+ 	 */
+ 	ATOMISP_SENSOR_CONFIG("INT33BE", 2, false),	/* OV5693 */
++	ATOMISP_SENSOR_CONFIG("OVTI5648", 2, false),	/* OV5648, no autofocus */
++	ATOMISP_SENSOR_CONFIG("XXOV5648", 2, false),	/* OV5648, no autofocus */
+ 	{}
+ };
+ 

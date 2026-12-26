@@ -1,0 +1,4 @@
+# T1550 built-in USB parts. The signed-in desktop user may use the scanner and type its result.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0c2e", ATTRS{idProduct}=="0e4a", SYMLINK+="t1550-scanner", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1546", ATTRS{idProduct}=="01a7", SYMLINK+="t1550-gps", TAG+="systemd", ENV{ID_MM_DEVICE_IGNORE}="1"

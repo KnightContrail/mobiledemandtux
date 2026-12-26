@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/modules/*/build/Makefile
+
+[Action]
+Description = Rebuilding the T1550 camera drivers in the background...
+When = PostTransaction
+Exec = /usr/bin/systemctl start --no-block t1550-camera-rebuild.service

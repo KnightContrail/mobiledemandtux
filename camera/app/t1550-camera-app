@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Camera app for the T1550: big buttons, front/back switch, timer, last picture."""
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import Property, QObject, QProcess, QStandardPaths, QTimer, QUrl, Signal, Slot
+from PySide6.QtDBus import QDBusConnection, QDBusMessage
+from PySide6.QtGui import QGuiApplication, QIcon, QTransform
+from PySide6.QtMultimedia import QCamera, QCameraDevice, QMediaCaptureSession, QMediaDevices
+from PySide6.QtQml import QQmlApplicationEngine
+
+SWITCH = "/usr/local/bin/t1550-camera"
+LABEL = "Tablet camera"
+
+
+class Backend(QObject):
+    changed = Signal()
+    saved = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self._message = ""
+        self._side = "front"
+        self._live = False
+        self._started_here = False
+        self.sink = None
+        self.camera = None
+        self.session = QMediaCaptureSession()
+        self.devices = QMediaDevices()
+        self.devices.videoInputsChanged.connect(self.connect_camera)
+        folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
+        self.folder = Path(folder or Path.home())
+        pictures = sorted(self.folder.glob("Camera_*.jpg"))
+        self._last = str(pictures[-1]) if pictures else ""
+        QGuiApplication.primaryScreen().orientationChanged.connect(self.changed)
+
+    # --- State shown by the window ---
+    message = Property(str, lambda self: self._message, notify=changed)
+    side = Property(str, lambda self: self._side, notify=changed)
+    live = Property(bool, lambda self: self._live, notify=changed)
+    last = Property(str, lambda self: QUrl.fromLocalFile(self._last).toString() if self._last else "", notify=changed)
+
+    def _angle(self):
+        screen = QGuiApplication.primaryScreen()
+        return screen.angleBetween(screen.nativeOrientation(), screen.orientation())
+
+    angle = Property(int, _angle, notify=changed)
+
+    def set(self, **values):
+        for key, value in values.items():
+            setattr(self, "_" + key, value)
+        self.changed.emit()
+
+    # --- Camera switch ---
+    def start(self, sink):
+        self.sink = sink
+        self.session.setVideoSink(sink)
+        sink.videoFrameChanged.connect(self.on_frame)
+        state = subprocess.run([SWITCH, "status"], capture_output=True, text=True).stdout.split() \
+            if Path(SWITCH).exists() else ["missing"]
+        if state[:1] == ["on"]:
+            self.set(side=state[1])
+            self.connect_camera()
+        elif state == ["missing"]:
+            self.set(message="The camera drivers are not installed.")
+        else:
+            self.set(message="The camera is off")
+
+    @Slot(str)
+    def switch_to(self, side):
+        self._started_here = self._started_here or not self._live
+        self.set(side=side, live=False, message=f"Starting {side} camera")
+        self.run([side])
+
+    def run(self, args):
+        process = QProcess(self)
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+
+        def done(code, _status):
+            text = bytes(process.readAll()).decode(errors="replace").strip()
+            if code:
+                self.set(message=text.splitlines()[-1] if text else "The camera did not start.")
+            else:
+                self.connect_camera()
+            process.deleteLater()
+
+        process.finished.connect(done)
+        process.start(SWITCH, args)
+
+    def connect_camera(self):
+        device = next((d for d in self.devices.videoInputs() if LABEL in d.description()), QCameraDevice())
+        if device.isNull():
+            return
+        if self.camera and self.camera.isActive():
+            return
+        self.camera = QCamera(device)
+        self.session.setCamera(self.camera)
+        self.camera.start()
+
+    def on_frame(self, frame):
+        if frame.isValid() and not self._live:
+            self.set(live=True, message="")
+
+    # --- Pictures ---
+    @Slot()
+    def shoot(self):
+        frame = self.sink.videoFrame() if self.sink else None
+        image = frame.toImage() if frame and frame.isValid() else None
+        if image is None or image.isNull():
+            self.set(message="No picture yet. Try again in a moment.")
+            return
+        image = image.transformed(QTransform().rotate(self._angle()))
+        self.folder.mkdir(parents=True, exist_ok=True)
+        path = self.folder / datetime.now().strftime("Camera_%Y%m%d_%H%M%S_%f.jpg")
+        if image.save(str(path), "JPG", 92):
+            self.set(last=str(path))
+            self.saved.emit("Saved in Pictures")
+        else:
+            self.saved.emit("The picture could not be saved")
+
+    @Slot()
+    def open_last(self):
+        if self._last:
+            viewer = next((v for v in ("gwenview", "koko") if QStandardPaths.findExecutable(v)), "xdg-open")
+            QProcess.startDetached(viewer, [self._last])
+
+    def close(self):
+        if self.camera:
+            self.camera.stop()
+        if self._started_here:
+            QProcess.startDetached(SWITCH, ["off"])
+
+
+def keep_screen_on():
+    call = QDBusMessage.createMethodCall(
+        "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", "Inhibit")
+    call.setArguments(["Camera", "Taking pictures"])
+    QDBusConnection.sessionBus().send(call)
+
+
+def main():
+    app = QGuiApplication(sys.argv)
+    app.setApplicationName("Camera")
+    app.setDesktopFileName("t1550-camera-app")
+    app.setWindowIcon(QIcon.fromTheme("camera-photo"))
+    backend = Backend()
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("backend", backend)
+    engine.load(Path(__file__).resolve().parent.parent / "share/t1550/camera.qml"
+                if Path(__file__).resolve().parent.name == "bin" else Path(__file__).resolve().parent / "camera.qml")
+    if not engine.rootObjects():
+        return 1
+    window = engine.rootObjects()[0]  # kept, or Python frees the video item inside it
+    video = window.findChild(QObject, "video")
+    QTimer.singleShot(0, lambda: backend.start(video.property("videoSink")))
+    keep_screen_on()
+    code = app.exec()
+    backend.close()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

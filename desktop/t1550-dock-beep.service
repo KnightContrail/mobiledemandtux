@@ -1,0 +1,13 @@
+[Unit]
+Description=Beep when the T1550 is docked
+PartOf=graphical-session.target
+After=graphical-session.target pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/t1550-dock-beep
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

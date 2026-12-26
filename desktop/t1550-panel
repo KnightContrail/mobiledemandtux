@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Swipe-down quick settings for the T1550. The window is in panel.qml."""
+import glob
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import Property, QObject, QProcess, QTimer, Signal, Slot
+from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+from PySide6.QtGui import QGuiApplication, QIcon
+from PySide6.QtQml import QQmlApplicationEngine
+
+CAMERA = "/usr/local/bin/t1550-camera"
+SCAN = "/usr/local/bin/t1550-scan"
+
+
+def run(*args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def internal_output(listing):
+    """(name, auto-rotate on) of the built-in screen from kscreen-doctor -j."""
+    try:
+        outputs = json.loads(listing)["outputs"]
+    except (ValueError, KeyError):
+        return "", False
+    for o in outputs:
+        if o.get("name", "").startswith(("DSI", "eDP")):
+            return o["name"], o.get("autoRotatePolicy", 0) != 0
+    return "", False
+
+
+class Backend(QObject):
+    changed = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self._state = {}
+        self.bus = QDBusConnection.sessionBus()
+        self.screen = ""
+
+    state = Property("QVariantMap", lambda self: self._state, notify=changed)
+
+    def put(self, **values):
+        self._state = {**self._state, **values}
+        self.changed.emit()
+
+    def keyboard(self):
+        return QDBusInterface("org.kde.KWin", "/VirtualKeyboard", "org.kde.kwin.VirtualKeyboard", self.bus)
+
+    def brightness_path(self):
+        display = QDBusInterface("org.kde.ScreenBrightness", "/org/kde/ScreenBrightness",
+                                 "org.kde.ScreenBrightness", self.bus).property("DisplaysDBusNames")
+        return f"/org/kde/ScreenBrightness/{display[0]}" if display else ""
+
+    @Slot()
+    def refresh(self):
+        self.screen, rotate = internal_output(run("kscreen-doctor", "-j"))
+        volume = run("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@")
+        level = re.search(r"([\d.]+)", volume)
+        path = self.brightness_path()
+        bright = QDBusInterface("org.kde.ScreenBrightness", path, "org.kde.ScreenBrightness.Display", self.bus) \
+            if path else None
+        top = bright.property("MaxBrightness") if bright else 0
+        battery = next(iter(sorted(glob.glob("/sys/class/power_supply/*/capacity"))), "")
+        self.put(
+            wifi=run("nmcli", "radio", "wifi").strip() == "enabled",
+            network=next((line[4:] for line in run("nmcli", "-t", "-f", "active,ssid", "dev", "wifi", "list",
+                                                   "--rescan", "no").splitlines() if line.startswith("yes:")), ""),
+            bluetooth="Powered: yes" in run("bluetoothctl", "show"),
+            rotate=rotate,
+            keyboard=bool(self.keyboard().property("enabled")),
+            volume=float(level[1]) if level else 0.0,
+            muted="MUTED" in volume,
+            brightness=(bright.property("Brightness") or 0) / top if top else -1.0,
+            battery=read(battery) if battery else "",
+            charging=read(battery.replace("capacity", "status")) == "Charging" if battery else False,
+            hasCamera=Path(CAMERA).exists(),
+            camera=run(CAMERA, "status").startswith("on") if Path(CAMERA).exists() else False,
+            hasScanner=Path(SCAN).exists() and Path("/dev/t1550-scanner").exists(),
+        )
+
+    def later(self, *args):
+        """Run a command without holding up the screen, then show the new state."""
+        process = QProcess(self)
+        process.finished.connect(lambda *_: (self.refresh(), process.deleteLater()))
+        process.start(args[0], list(args[1:]))
+
+    @Slot(str, bool)
+    def toggle(self, name, on):
+        self.put(**{name: on})
+        if name == "wifi":
+            self.later("nmcli", "radio", "wifi", "on" if on else "off")
+        elif name == "bluetooth":
+            if on:
+                run("rfkill", "unblock", "bluetooth")
+            self.later("bluetoothctl", "power", "on" if on else "off")
+        elif name == "rotate" and self.screen:
+            self.later("kscreen-doctor", f"output.{self.screen}.autoRotatePolicy.{'always' if on else 'never'}")
+        elif name == "keyboard":
+            self.keyboard().setProperty("enabled", on)
+        elif name == "camera":
+            self.later(CAMERA, "on" if on else "off")
+        elif name == "muted":
+            self.later("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if on else "0")
+
+    @Slot(float)
+    def set_volume(self, value):
+        QProcess.startDetached("wpctl", ["set-volume", "@DEFAULT_AUDIO_SINK@", f"{value:.2f}"])
+
+    @Slot(float)
+    def set_brightness(self, value):
+        path = self.brightness_path()
+        if not path:
+            return
+        screen = QDBusInterface("org.kde.ScreenBrightness", path, "org.kde.ScreenBrightness.Display", self.bus)
+        top = screen.property("MaxBrightness") or 0
+        # Never fully dark, so the slider can always be found again.
+        screen.asyncCall("SetBrightness", max(int(value * top), top // 20), 1)
+
+    @Slot(str)
+    def open(self, name):
+        if name == "power":
+            self.bus.send(QDBusMessage.createMethodCall(
+                "org.kde.LogoutPrompt", "/LogoutPrompt", "org.kde.LogoutPrompt", "promptAll"))
+            return
+        command = {
+            "screenshot": ["spectacle"],
+            "settings": ["systemsettings"],
+            "lock": ["loginctl", "lock-session"],
+            "scan": [SCAN],
+        }[name]
+        if shutil.which(command[0]):
+            # Leaves time for the menu to slide away and the text box to get the cursor back.
+            QTimer.singleShot(500, lambda: QProcess.startDetached(command[0], command[1:]))
+
+
+def main():
+    app = QGuiApplication(sys.argv)
+    app.setApplicationName("t1550-panel")
+    app.setDesktopFileName("t1550-panel")
+    app.setQuitOnLastWindowClosed(False)
+    if not QIcon.themeName():
+        QIcon.setThemeName("breeze-dark")
+    backend = Backend()
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("backend", backend)
+    here = Path(__file__).resolve().parent
+    engine.load(here.parent / "share/t1550/panel.qml" if here.name == "bin" else here / "panel.qml")
+    if len(engine.rootObjects()) < 1:
+        return 1
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

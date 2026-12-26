@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# The T1550 always reports headphones as plugged in, so sound would go to the jack.
+# This picks the speaker once at login. Real headphones: pick them from the volume icon.
+set -euo pipefail
+export LC_ALL=C
+pick() {
+    pactl --format=json list sinks | python3 -c '
+import json, sys
+def speaker(text): return "speaker" in text.lower()
+for sink in json.load(sys.stdin):
+    ports = [p["name"] for p in sink.get("ports", []) if speaker(p["name"] + " " + p.get("description", ""))]
+    if ports or speaker(sink["name"] + " " + sink.get("description", "")):
+        print(sink["name"], *ports[:1])
+        break'
+}
+for _ in $(seq 20); do
+    read -r sink port <<<"$(pick 2>/dev/null || true)" || true
+    [[ -n ${sink:-} ]] && break
+    sleep 1
+done
+[[ -n ${sink:-} ]] || { echo "No speaker output was found. See: pactl list sinks" >&2; exit 1; }
+[[ -z ${port:-} ]] || pactl set-sink-port "$sink" "$port"
+pactl set-default-sink "$sink"
